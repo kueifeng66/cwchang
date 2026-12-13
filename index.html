@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <link href="styles.css?v=6" rel="stylesheet">
+  <link href="styles.css?v=8" rel="stylesheet">
   <title>Clock-In / Clock-Out Calendar</title>
-  <script defer src="script.js?v=6"></script>
+  <script defer src="script.js?v=8"></script>
 </head>
 <body>
   <main class="app-layout">
@@ -36,7 +36,7 @@
 
       <div id="header"></div>
 
-      <div class="punch-panel" aria-label="Quick punch controls and color legend">
+      <div class="punch-panel" aria-label="Attendance color legend">
         <div class="legend-card">
           <div class="legend-title">Status Guide</div>
           <div class="legend-item">
@@ -52,14 +52,14 @@
           <div class="legend-slot"><span>▼ Lower</span><span>≥ 12:00</span></div>
         </div>
 
-        <button type="button" id="quickPunchInBtn" class="sidebar-punch-btn sidebar-in-btn">
-          <span class="btn-dot dot-in" aria-hidden="true"></span>
-          <span>Punch In</span>
-        </button>
-        <button type="button" id="quickPunchOutBtn" class="sidebar-punch-btn sidebar-out-btn">
-          <span class="btn-dot dot-out" aria-hidden="true"></span>
-          <span>Punch Out</span>
-        </button>
+																							
+																 
+							   
+				 
+																							  
+																  
+								
+				 
       </div>
     </aside>
 
@@ -70,6 +70,7 @@
 
   <div id="tooltip" class="tooltip" role="status" aria-live="polite"></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <p id="srStatus" role="status" class="sr-only"></p>
 
   <!-- WebKit-safe centered 3D flip stage for viewing full YYYY-MM-DD HH:MM:SS punch logs -->
   <div id="cardOverlay" class="overlay"></div>
@@ -79,15 +80,27 @@
       <div id="flipBackFace" class="flip-stage-face flip-stage-back" role="region" aria-labelledby="flipBackTitle">
         <div class="flip-back-shell">
           <div class="back-header">
-            <span id="flipBackTitle" class="back-date-title"></span>
+            <span id="flipBackTitle" class="back-date-title" tabindex="-1"></span>
             <button type="button" id="flipBackCloseBtn" class="back-close-btn" aria-label="Close punch record card">×</button>
           </div>
-          <div id="flipRecordsBody" class="punch-records-body"></div>
-          <div class="back-footer">Double-tap / double-click or tap outside to flip back</div>
+          <div id="flipRecordsBody" class="punch-records-body" role="list" aria-labelledby="flipBackTitle"></div>
+          <div id="flipBackFooter" class="back-footer">Double-tap / double-click or tap outside to flip back</div>
         </div>
       </div>
     </div>
   </div>
+
+  <!-- Confirmation modal dialog for desktop 1.5-second hold deletion -->
+  <dialog id="deleteConfirmDialog" class="delete-confirm-dialog" closedby="any" aria-labelledby="deleteConfirmTitle">
+    <form method="dialog" class="delete-confirm-form">
+      <h1 id="deleteConfirmTitle" class="delete-confirm-title">Are you sure to delete it?</h1>
+      <p id="deleteConfirmDetail" class="delete-confirm-detail"></p>
+      <div class="delete-confirm-actions">
+        <button type="submit" value="no" class="delete-confirm-btn btn-no" autofocus>No</button>
+        <button type="submit" value="yes" class="delete-confirm-btn btn-yes">Yes</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Native modal dialog asking whether user wants to Punch In or Punch Out -->
   <dialog id="punchDialog" class="punch-dialog" closedby="any" aria-labelledby="punchDialogTitle">
@@ -141,9 +154,9 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
     import { getAnalytics, isSupported } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-analytics.js";
-    import { getDatabase, ref, get, set, update, push, onValue } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-database.js";
+    import { getDatabase, ref, get, set, update, push, remove, onValue } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-database.js";
 
-    const firebaseConfig = {
+        const firebaseConfig = {
       apiKey: "AIzaSyDNvOPXE1MiypxUiXP09C8PybGzekldNn8",
   authDomain: "sishin-a38f3.firebaseapp.com",
   databaseURL: "https://sishin-a38f3-default-rtdb.asia-southeast1.firebasedatabase.app",
@@ -153,6 +166,7 @@
   appId: "1:545754396319:web:a05d62107fe8f711d3d4aa",
   measurementId: "G-XY7BX437B0"
     };
+
 
     const app = initializeApp(firebaseConfig);
     isSupported().then((supported) => {
@@ -167,6 +181,7 @@
     window.firebaseSet = set;
     window.firebaseUpdate = update;
     window.firebasePush = push;
+    window.firebaseRemove = remove;
     window.firebaseOnValue = onValue;
 
     window.dispatchEvent(new CustomEvent("firebase-ready"));

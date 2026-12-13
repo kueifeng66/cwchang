@@ -52,6 +52,8 @@ const state = {
   punchData: {}, // Keyed by YYYY-MM-DD (persisted in Firebase Realtime Database)
   selectedDayInfo: null,
   flippedDayInfo: null,
+  pendingDeleteContext: null,
+  deletingRecordIds: new Set(),
   firebaseConnected: false,
   pendingWrites: [],
   lastTrailTime: 0,
@@ -63,6 +65,7 @@ const dom = {
   tooltip: document.getElementById('tooltip'),
   header: document.getElementById('header'),
   toast: document.getElementById('toast'),
+  srStatus: document.getElementById('srStatus'),
   cardOverlay: document.getElementById('cardOverlay'),
   flipStage: document.getElementById('flipStage'),
   flipStageInner: document.getElementById('flipStageInner'),
@@ -70,11 +73,12 @@ const dom = {
   flipBackTitle: document.getElementById('flipBackTitle'),
   flipBackCloseBtn: document.getElementById('flipBackCloseBtn'),
   flipRecordsBody: document.getElementById('flipRecordsBody'),
+  flipBackFooter: document.getElementById('flipBackFooter'),
+  deleteConfirmDialog: document.getElementById('deleteConfirmDialog'),
+  deleteConfirmDetail: document.getElementById('deleteConfirmDetail'),
   punchDialog: document.getElementById('punchDialog'),
   dialogLiveTime: document.getElementById('dialogLiveTime'),
   dialogPeriodHint: document.getElementById('dialogPeriodHint'),
-  quickPunchInBtn: document.getElementById('quickPunchInBtn'),
-  quickPunchOutBtn: document.getElementById('quickPunchOutBtn'),
 };
 
 // ============================================================================
@@ -716,47 +720,14 @@ class IosWheelPicker {
 // ============================================================================
 
 /**
- * Normalizes a single day's Firebase or local record into:
- * {
- *   date,
- *   upperStatus: 'in'|'out'|null,
- *   upperTimestamp: string|null,
- *   lowerStatus: 'in'|'out'|null,
- *   lowerTimestamp: string|null,
- *   records: [...]
- * }
+ * Computes authoritative AM/PM status and latest timestamps from a sorted list of records.
  */
-function normalizeDayEntry(dateKey, raw) {
-  if (!raw || typeof raw !== 'object') {
-    return {
-      date: dateKey,
-      upperStatus: null,
-      upperTimestamp: null,
-      lowerStatus: null,
-      lowerTimestamp: null,
-      records: [],
-    };
-  }
+function deriveDaySummaryFromRecords(dateKey, recordsList) {
+  let upperStatus = null;
+  let upperTimestamp = null;
+  let lowerStatus = null;
+  let lowerTimestamp = null;
 
-  let recordsList = [];
-  if (raw.records && typeof raw.records === 'object') {
-    recordsList = Object.entries(raw.records)
-      .map(([id, item]) => ({ id, ...item }))
-      .filter((r) => r && r.timestamp)
-      .sort((a, b) => {
-        if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
-          return a.createdAt - b.createdAt;
-        }
-        return String(a.timestamp).localeCompare(String(b.timestamp));
-      });
-  }
-
-  let upperStatus = raw.upperStatus || null;
-  let upperTimestamp = raw.upperTimestamp || null;
-  let lowerStatus = raw.lowerStatus || null;
-  let lowerTimestamp = raw.lowerTimestamp || null;
-
-  // Derive authoritative latest upper/lower half status and timestamp from chronological records
   recordsList.forEach((rec) => {
     const act = rec.action === 'out' || rec.type === 'Punch Out' ? 'out' : 'in';
     let isAM = rec.period === 'AM';
@@ -784,7 +755,48 @@ function normalizeDayEntry(dateKey, raw) {
   };
 }
 
-async function writePunchToFirebase(dateKey, entry, isBeforeNoon, action) {
+/**
+ * Normalizes a single day's Firebase or local record into:
+ * {
+ *   date,
+ *   upperStatus: 'in'|'out'|null,
+ *   upperTimestamp: string|null,
+ *   lowerStatus: 'in'|'out'|null,
+ *   lowerTimestamp: string|null,
+ *   records: [...]
+ * }
+ */
+function normalizeDayEntry(dateKey, raw) {
+  if (!raw || typeof raw !== 'object') {
+    return deriveDaySummaryFromRecords(dateKey, []);
+  }
+
+  const hasRecordsMap = Boolean(raw.records && typeof raw.records === 'object');
+  let recordsList = [];
+  if (hasRecordsMap) {
+    recordsList = Object.entries(raw.records)
+      .map(([id, item]) => ({ id, ...item }))
+      .filter((r) => r && r.timestamp)
+      .sort((a, b) => {
+        if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
+          return a.createdAt - b.createdAt;
+        }
+        return String(a.timestamp).localeCompare(String(b.timestamp));
+      });
+    return deriveDaySummaryFromRecords(dateKey, recordsList);
+  }
+
+  return {
+    date: dateKey,
+    upperStatus: raw.upperStatus || null,
+    upperTimestamp: raw.upperTimestamp || null,
+    lowerStatus: raw.lowerStatus || null,
+    lowerTimestamp: raw.lowerTimestamp || null,
+    records: [],
+  };
+}
+
+async function writePunchToFirebase(dateKey, entry, isBeforeNoon, action, preallocatedId = null) {
   const db = window.firebaseDB;
   const ref = window.firebaseRef;
   const update = window.firebaseUpdate;
@@ -792,14 +804,15 @@ async function writePunchToFirebase(dateKey, entry, isBeforeNoon, action) {
   const set = window.firebaseSet;
 
   if (!db || !ref || !update || !push || !set) {
-    state.pendingWrites.push({ dateKey, entry, isBeforeNoon, action });
+    state.pendingWrites.push({ dateKey, entry, isBeforeNoon, action, preallocatedId });
     return;
   }
 
   try {
-    const recordsRef = ref(db, `punches/${dateKey}/records`);
-    const newRecordRef = push(recordsRef);
-    await set(newRecordRef, entry);
+    const targetRef = preallocatedId
+      ? ref(db, `punches/${dateKey}/records/${preallocatedId}`)
+      : push(ref(db, `punches/${dateKey}/records`));
+    await set(targetRef, entry);
 
     const dayPatch = {
       date: dateKey,
@@ -819,6 +832,70 @@ async function writePunchToFirebase(dateKey, entry, isBeforeNoon, action) {
   }
 }
 
+async function deletePunchRecordFromDataAndFirebase(dateKey, record) {
+  const existing = state.punchData[dateKey];
+  const remaining = (existing?.records || []).filter(
+    (r) => r.id !== record.id && !(r.timestamp === record.timestamp && r.createdAt === record.createdAt)
+  );
+
+  if (remaining.length === 0) {
+    delete state.punchData[dateKey];
+  } else {
+    state.punchData[dateKey] = deriveDaySummaryFromRecords(dateKey, remaining);
+  }
+
+  // Immediately update calendar cell colors & open tooltip without interrupting row collapse animation
+  document.querySelectorAll('#calendar .card').forEach((card) => {
+    renderCardPunchState(card);
+  });
+  if (state.selectedDayInfo && dom.tooltip?.style.display === 'block') {
+    const { dateKey: selKey, y, m, d } = state.selectedDayInfo;
+    showDayTooltip(selKey, y, m, d);
+  }
+  if (state.flippedDayInfo && state.flippedDayInfo.dateKey === dateKey && dom.flipFrontFace) {
+    const daySummary = state.punchData[dateKey];
+    dom.flipFrontFace.className = 'flip-stage-face flip-stage-front';
+    if (daySummary?.upperStatus === 'in') dom.flipFrontFace.classList.add('upper-in');
+    else if (daySummary?.upperStatus === 'out') dom.flipFrontFace.classList.add('upper-out');
+    if (daySummary?.lowerStatus === 'in') dom.flipFrontFace.classList.add('lower-in');
+    else if (daySummary?.lowerStatus === 'out') dom.flipFrontFace.classList.add('lower-out');
+  }
+
+  const labelText = `${record.type || (record.action === 'out' ? 'Punch Out' : 'Punch In')} ${record.timestamp}`;
+  if (dom.srStatus) {
+    dom.srStatus.textContent = `${labelText} deleted`;
+  }
+  showToast('✓ Record deleted successfully');
+
+  const db = window.firebaseDB;
+  const ref = window.firebaseRef;
+  const remove = window.firebaseRemove;
+  const update = window.firebaseUpdate;
+  if (!db || !ref || !remove || !update) return;
+
+  try {
+    if (remaining.length === 0) {
+      await remove(ref(db, `punches/${dateKey}`));
+    } else {
+      if (record.id && !String(record.id).startsWith('local-')) {
+        await remove(ref(db, `punches/${dateKey}/records/${record.id}`));
+      }
+      const summary = state.punchData[dateKey];
+      await update(ref(db, `punches/${dateKey}`), {
+        date: dateKey,
+        upperStatus: summary.upperStatus,
+        upperTimestamp: summary.upperTimestamp,
+        lowerStatus: summary.lowerStatus,
+        lowerTimestamp: summary.lowerTimestamp,
+        updatedAt: formatDateTime(getNow()),
+      });
+    }
+  } catch (err) {
+    console.error('Error deleting punch record from Firebase:', err);
+    showToast(`Error deleting record: ${err.message}`);
+  }
+}
+
 function initFirebaseRealtimeSync() {
   if (state.firebaseConnected) return;
   const db = window.firebaseDB;
@@ -831,7 +908,7 @@ function initFirebaseRealtimeSync() {
   // Flush any punches queued before the Firebase module finished loading
   while (state.pendingWrites.length > 0) {
     const job = state.pendingWrites.shift();
-    writePunchToFirebase(job.dateKey, job.entry, job.isBeforeNoon, job.action);
+    writePunchToFirebase(job.dateKey, job.entry, job.isBeforeNoon, job.action, job.preallocatedId);
   }
 
   onValue(
@@ -875,24 +952,20 @@ function recordPunch(action, customDate = getNow()) {
     createdAt: customDate.getTime(),
   };
 
+  let entryId = `local-${entry.createdAt}`;
+  let preallocatedId = null;
+  if (window.firebaseDB && window.firebaseRef && window.firebasePush) {
+    const newRef = window.firebasePush(window.firebaseRef(window.firebaseDB, `punches/${dateKey}/records`));
+    if (newRef?.key) {
+      entryId = newRef.key;
+      preallocatedId = newRef.key;
+    }
+  }
+
   // Optimistic local state update for instant visual feedback
-  const existing = state.punchData[dateKey] || {
-    date: dateKey,
-    upperStatus: null,
-    upperTimestamp: null,
-    lowerStatus: null,
-    lowerTimestamp: null,
-    records: [],
-  };
-  const updatedRecords = [...existing.records, { id: `local-${entry.createdAt}`, ...entry }];
-  state.punchData[dateKey] = {
-    date: dateKey,
-    upperStatus: isBeforeNoon ? normalizedAction : existing.upperStatus,
-    upperTimestamp: isBeforeNoon ? timestamp : existing.upperTimestamp,
-    lowerStatus: isBeforeNoon ? existing.lowerStatus : normalizedAction,
-    lowerTimestamp: isBeforeNoon ? existing.lowerTimestamp : timestamp,
-    records: updatedRecords,
-  };
+  const existing = state.punchData[dateKey] || deriveDaySummaryFromRecords(dateKey, []);
+  const updatedRecords = [...existing.records, { id: entryId, ...entry }];
+  state.punchData[dateKey] = deriveDaySummaryFromRecords(dateKey, updatedRecords);
 
   // Ensure the month containing the punched date is visible
   if (state.year !== y || state.month !== m) {
@@ -907,7 +980,7 @@ function recordPunch(action, customDate = getNow()) {
   }
 
   // Persist to Firebase Realtime Database
-  writePunchToFirebase(dateKey, entry, isBeforeNoon, normalizedAction);
+  writePunchToFirebase(dateKey, entry, isBeforeNoon, normalizedAction, preallocatedId);
 
   const halfLabel = isBeforeNoon ? 'Upper half' : 'Lower half';
   const colorLabel = normalizedAction === 'in' ? 'light green' : 'dark green';
@@ -1143,11 +1216,278 @@ function renderCardPunchState(card) {
   }
 }
 
+// ============================================================================
+// 6B. SWIPE-LEFT DELETE (iPhone) & 1.5s HOLD DELETE CONFIRMATION (Desktop)
+// ============================================================================
+
+const swipeRowHandles = new WeakMap();
+let recordsViewportObserver = null;
+let recordsMutationObserver = null;
+
+function isSwipeDeleteEnabled() {
+  return (
+    window.innerWidth <= 600 ||
+    window.matchMedia('(pointer: coarse), (hover: none)').matches ||
+    navigator.maxTouchPoints > 0
+  );
+}
+
+function openDeleteConfirmDialog(ctx) {
+  if (!dom.deleteConfirmDialog) return;
+  state.pendingDeleteContext = ctx;
+  const label = ctx.rec.type || (ctx.rec.action === 'out' ? 'Punch Out' : 'Punch In');
+  if (dom.deleteConfirmDetail) {
+    dom.deleteConfirmDetail.textContent = `${label} • ${ctx.rec.timestamp}`;
+  }
+  dom.deleteConfirmDialog.returnValue = '';
+  if (!dom.deleteConfirmDialog.open) {
+    dom.deleteConfirmDialog.showModal();
+  }
+}
+
+async function animateAndRemoveRecordRow(rowEl, contentEl, dateKey, rec, viaSwipe = false, ioEntry = null) {
+  if (!rowEl || rowEl.classList.contains('is-removing')) return;
+  rowEl.classList.add('is-removing');
+  state.deletingRecordIds.add(rec.id);
+
+  const handle = swipeRowHandles.get(rowEl);
+  if (handle) {
+    recordsViewportObserver?.unobserve(rowEl);
+    handle.observer.disconnect();
+  }
+
+  // Move focus cleanly before removing or inerting the row
+  const listEl = dom.flipRecordsBody;
+  if (listEl && rowEl.contains(document.activeElement)) {
+    const activeRows = [...listEl.querySelectorAll('.punch-record-row')].filter(
+      (r) => r === rowEl || !r.classList.contains('is-removing')
+    );
+    const idx = activeRows.indexOf(rowEl);
+    const neighbor = activeRows[idx + 1] ?? activeRows[idx - 1];
+    const nextFocusTarget = neighbor?.querySelector('.punch-record-item') ?? dom.flipBackTitle;
+    nextFocusTarget?.focus();
+  }
+
+  // Delete from state + Firebase Realtime Database immediately
+  const deletePromise = deletePunchRecordFromDataAndFirebase(dateKey, rec);
+
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const animOpts = { duration: reduceMotion ? 140 : 260, easing: 'ease', fill: 'forwards' };
+  const startHeight = ioEntry?.boundingClientRect?.height ?? rowEl.getBoundingClientRect().height;
+
+  rowEl.animate(
+    [
+      { height: `${startHeight}px`, opacity: 1 },
+      { height: '0px', opacity: 0, marginTop: '0px', marginBottom: '-0.65rem' },
+    ],
+    animOpts
+  );
+
+  if (!reduceMotion && contentEl) {
+    if (viaSwipe && ioEntry?.rootBounds) {
+      const rect = ioEntry.boundingClientRect;
+      const x = rect.x - ioEntry.rootBounds.x;
+      const translateDist = -(x + rect.width);
+      contentEl.animate([{ translate: `${translateDist}px` }], animOpts);
+    } else {
+      contentEl.animate([{ transform: 'translateX(-2.5rem)', opacity: 0 }], animOpts);
+    }
+  }
+
+  await Promise.allSettled(rowEl.getAnimations({ subtree: true }).map((a) => a.finished));
+  await deletePromise;
+  state.deletingRecordIds.delete(rec.id);
+
+  // Check if list is now empty
+  if (listEl) {
+    const remainingVisible = [...listEl.querySelectorAll('.punch-record-row')].filter(
+      (r) => !r.classList.contains('is-removing')
+    );
+    if (remainingVisible.length === 0 && !listEl.querySelector('.no-records-msg')) {
+      const emptyMsg = document.createElement('div');
+      emptyMsg.className = 'no-records-msg';
+      emptyMsg.textContent = 'No clock-in / clock-out records for this date.';
+      listEl.appendChild(emptyMsg);
+    }
+  }
+
+  // Safari scroll-latching protection: defer actual DOM removal after momentum swipe
+  if (viaSwipe && globalThis.GestureEvent) {
+    rowEl.inert = true;
+    rowEl.style.display = 'none';
+    setTimeout(() => rowEl.remove(), 5000);
+  } else {
+    rowEl.remove();
+  }
+}
+
+function setupSwipeableRecordRow(rowEl) {
+  if (swipeRowHandles.has(rowEl)) return swipeRowHandles.get(rowEl);
+
+  const track = rowEl.querySelector('.punch-record-track');
+  const content = rowEl.querySelector('.punch-record-item');
+  const rec = rowEl._punchRecordData;
+  const dateKey = rowEl.dataset.dateKey;
+  if (!track || !content || !rec || !dateKey) return null;
+
+  rowEl.classList.add('is-initialized');
+
+  // Block accidental desktop trackpad horizontal wheel scrolling on wide desktop viewports
+  track.addEventListener(
+    'wheel',
+    (e) => {
+      if (
+        window.innerWidth > 600 &&
+        window.matchMedia('(hover: hover) and (pointer: fine)').matches &&
+        Math.abs(e.deltaX) > Math.abs(e.deltaY)
+      ) {
+        e.preventDefault();
+      }
+    },
+    { passive: false }
+  );
+
+  const activateThreshold = 0.8;
+  const commitThreshold = 0.22;
+
+  const evaluateSwipePosition = (ratio = null) => {
+    const trackWidth = track.clientWidth;
+    // Ignore 3D rotateY(90deg) projection collapse when track has not actually scrolled horizontally
+    if (trackWidth < 40 || !state.flippedDayInfo) return;
+    const scrolledFraction = track.scrollLeft / trackWidth;
+
+    if (scrolledFraction >= 0.76 && (ratio === null || ratio <= commitThreshold + 0.06)) {
+      animateAndRemoveRecordRow(rowEl, content, dateKey, rec, true, {
+        boundingClientRect: content.getBoundingClientRect(),
+        rootBounds: track.getBoundingClientRect(),
+      });
+      return;
+    }
+
+    const shouldActivate =
+      scrolledFraction >= 0.18 && (ratio === null || ratio < activateThreshold);
+    rowEl.classList.toggle('is-activating', shouldActivate);
+  };
+
+  track.addEventListener('scroll', () => evaluateSwipePosition(null), { passive: true });
+
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const entry = entries.at(-1);
+      if (!entry || !entry.rootBounds) return;
+      evaluateSwipePosition(entry.intersectionRatio);
+    },
+    {
+      root: track,
+      threshold: [commitThreshold, activateThreshold],
+    }
+  );
+
+  const handle = { observer, content, track };
+  swipeRowHandles.set(rowEl, handle);
+  return handle;
+}
+
+function ensureRecordsListObservers() {
+  if (!dom.flipRecordsBody || recordsViewportObserver) return;
+
+  recordsViewportObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const rowEl = entry.target;
+        if (!isSwipeDeleteEnabled()) continue;
+        if (entry.isIntersecting) {
+          const handle = swipeRowHandles.get(rowEl) ?? setupSwipeableRecordRow(rowEl);
+          handle?.observer.observe(handle.content);
+        } else {
+          const handle = swipeRowHandles.get(rowEl);
+          handle?.observer.unobserve(handle.content);
+        }
+      }
+    },
+    { root: dom.flipRecordsBody }
+  );
+
+  recordsMutationObserver = new MutationObserver((mutations) => {
+    for (const mutation of mutations) {
+      for (const node of mutation.addedNodes) {
+        if (node.nodeType === Node.ELEMENT_NODE && node.matches('.punch-record-row')) {
+          recordsViewportObserver.observe(node);
+        }
+      }
+    }
+  });
+
+  recordsMutationObserver.observe(dom.flipRecordsBody, { childList: true });
+}
+
+function attachDesktopHoldAndKeyboardDelete(rowEl, itemEl, dateKey, rec) {
+  let holdTimer = null;
+  let startX = 0;
+  let startY = 0;
+  let suppressNextClick = false;
+
+  const cancelHold = () => {
+    if (holdTimer) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    itemEl.classList.remove('is-holding');
+  };
+
+  itemEl.addEventListener('pointerdown', (e) => {
+    // Desktop mouse (or pen) 0.5second long press
+    if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    cancelHold();
+    suppressNextClick = false;
+    startX = e.clientX;
+    startY = e.clientY;
+    itemEl.classList.add('is-holding');
+
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      itemEl.classList.remove('is-holding');
+      suppressNextClick = true;
+      lastFlipActionTime = performance.now();
+      openDeleteConfirmDialog({ rowEl, itemEl, dateKey, rec });
+    }, 500);
+  });
+
+  itemEl.addEventListener('pointermove', (e) => {
+    if (!holdTimer || e.pointerType !== 'mouse') return;
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) > 10) {
+      cancelHold();
+    }
+  });
+
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach((evtName) => {
+    itemEl.addEventListener(evtName, cancelHold);
+  });
+
+  itemEl.addEventListener('click', (e) => {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  });
+
+  // Keyboard accessibility (Delete / Backspace on focused record opens confirmation dialog)
+  itemEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      e.stopPropagation();
+      openDeleteConfirmDialog({ rowEl, itemEl, dateKey, rec });
+    }
+  });
+}
+
 /**
  * Populates the centered 3D flip stage with the specified date's recorded YYYY-MM-DD HH:MM:SS logs.
  */
-function populateFlipStageContent(dateKey, y, m, d) {
+function populateFlipStageContent(dateKey, y, m, d, forceRebuild = false) {
   if (!dom.flipFrontFace || !dom.flipBackTitle || !dom.flipRecordsBody) return;
+  ensureRecordsListObservers();
 
   const dow = zellerCongruence(d, m, y);
   const weekLabel = WEEKDAY_LABELS[dow] || '';
@@ -1169,6 +1509,17 @@ function populateFlipStageContent(dateKey, y, m, d) {
   dom.flipBackTitle.textContent = `${dateKey} ${weekLabel}`;
   dom.flipBackCloseBtn?.setAttribute('aria-label', `Close ${dateKey} card`);
 
+  if (dom.flipBackFooter) {
+    const isTouchUI =
+      window.innerWidth <= 480 || !window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    dom.flipBackFooter.textContent = isTouchUI
+      ? 'Swipe left on an item to delete • Tap outside to flip back'
+      : 'Hold an item 1.5s to delete • Double-click or click outside to flip back';
+  }
+
+  // Avoid wiping DOM mid-collapse animation while a delete is actively animating
+  if (!forceRebuild && state.deletingRecordIds.size > 0) return;
+
   const records = dayData?.records || [];
   dom.flipRecordsBody.innerHTML = '';
 
@@ -1182,8 +1533,24 @@ function populateFlipStageContent(dateKey, y, m, d) {
 
   records.forEach((rec) => {
     const isOut = rec.action === 'out' || rec.type === 'Punch Out';
+
+    const row = document.createElement('div');
+    row.className = 'punch-record-row';
+    row.setAttribute('role', 'listitem');
+    row.dataset.recordId = String(rec.id || '');
+    row.dataset.dateKey = dateKey;
+    row._punchRecordData = rec;
+
+    const track = document.createElement('div');
+    track.className = 'punch-record-track';
+
     const item = document.createElement('div');
     item.className = `punch-record-item ${isOut ? 'record-out' : 'record-in'}`;
+    item.setAttribute('tabindex', '0');
+    item.setAttribute(
+      'aria-label',
+      `${isOut ? 'Punch Out' : 'Punch In'} at ${rec.timestamp}. Press Delete to remove.`
+    );
 
     const topRow = document.createElement('div');
     topRow.className = 'record-top-row';
@@ -1206,7 +1573,14 @@ function populateFlipStageContent(dateKey, y, m, d) {
     tsEl.textContent = rec.timestamp;
 
     item.append(topRow, tsEl);
-    dom.flipRecordsBody.appendChild(item);
+    track.appendChild(item);
+    row.appendChild(track);
+    dom.flipRecordsBody.appendChild(row);
+
+    attachDesktopHoldAndKeyboardDelete(row, item, dateKey, rec);
+    if (isSwipeDeleteEnabled()) {
+      recordsViewportObserver?.observe(row);
+    }
   });
 }
 
@@ -1257,7 +1631,7 @@ function openFlipCard(dateKey, y, m, d) {
   hideTooltip();
 
   state.flippedDayInfo = { dateKey, y, m, d };
-  populateFlipStageContent(dateKey, y, m, d);
+  populateFlipStageContent(dateKey, y, m, d, true);
 
   if (dom.flipStage) {
     dom.flipStage.classList.remove('is-flipped');
@@ -1707,26 +2081,28 @@ function openPunchDialog() {
   updateClocks();
 }
 
+function attachLightDismissFallback(dialog) {
+  if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+  const isOutside = (e) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  dialog.addEventListener('pointerdown', (e) => {
+    pressedOutside = e.target === dialog && isOutside(e);
+  });
+  dialog.addEventListener('pointerup', (e) => {
+    if (pressedOutside && e.target === dialog && isOutside(e)) {
+      dialog.close();
+    }
+    pressedOutside = false;
+  });
+}
+
 function initPunchDialogAndButtons() {
   const dialog = dom.punchDialog;
   if (dialog) {
-    // Fallback for browsers without native <dialog closedby="any"> support
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      const isOutside = (e) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      dialog.addEventListener('pointerdown', (e) => {
-        pressedOutside = e.target === dialog && isOutside(e);
-      });
-      dialog.addEventListener('pointerup', (e) => {
-        if (pressedOutside && e.target === dialog && isOutside(e)) {
-          dialog.close();
-        }
-        pressedOutside = false;
-      });
-    }
+    attachLightDismissFallback(dialog);
 
     dialog.addEventListener('close', () => {
       const choice = dialog.returnValue;
@@ -1747,12 +2123,28 @@ function initPunchDialogAndButtons() {
     });
   }
 
-  dom.quickPunchInBtn?.addEventListener('click', () => recordPunch('in'));
-  dom.quickPunchOutBtn?.addEventListener('click', () => recordPunch('out'));
+  const delDialog = dom.deleteConfirmDialog;
+  if (delDialog) {
+    attachLightDismissFallback(delDialog);
+
+    delDialog.addEventListener('close', () => {
+      const choice = delDialog.returnValue;
+      delDialog.returnValue = '';
+      const ctx = state.pendingDeleteContext;
+      state.pendingDeleteContext = null;
+      lastFlipActionTime = performance.now();
+
+      if (choice === 'yes' && ctx) {
+        animateAndRemoveRecordRow(ctx.rowEl, ctx.itemEl, ctx.dateKey, ctx.rec, false, null);
+      }
+    });
+  }
 
   // Tapping empty background outside calendar/controls dismisses mobile day selection & tooltip
   document.addEventListener('click', (e) => {
-    if (e.target.closest('.card, .picker-container, #tooltip, #flipStageInner, #punchDialog')) return;
+    if (e.target.closest('.card, .picker-container, #tooltip, #flipStageInner, #punchDialog, #deleteConfirmDialog')) {
+      return;
+    }
     if (state.selectedDayInfo) clearDaySelection();
   });
 
@@ -1779,7 +2171,9 @@ function initPunchDialogAndButtons() {
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      closeAllFlippedCards();
+      if (!dom.punchDialog?.open && !dom.deleteConfirmDialog?.open) {
+        closeAllFlippedCards();
+      }
     } else if (e.key === '+' || e.key === '=') {
       setIntensity(intensity + 0.05);
     } else if (e.key === '-' || e.key === '_') {
