@@ -420,6 +420,7 @@ dialog::backdrop {
 }
 
 .delete-confirm-btn {
+  min-height: 4.4rem;
   padding: 0.95rem 1rem;
   border-radius: 0.7rem;
   font-size: 1.4rem;

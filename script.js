@@ -1351,15 +1351,29 @@ function setupSwipeableRecordRow(rowEl) {
   const commitThreshold = 0.22;
 
   const evaluateSwipePosition = (ratio = null) => {
+    if (
+      rowEl.classList.contains('is-removing') ||
+      rowEl.dataset.confirmPending ||
+      dom.deleteConfirmDialog?.open
+    ) {
+      return;
+    }
+
     const trackWidth = track.clientWidth;
     // Ignore 3D rotateY(90deg) projection collapse when track has not actually scrolled horizontally
     if (trackWidth < 40 || !state.flippedDayInfo) return;
     const scrolledFraction = track.scrollLeft / trackWidth;
 
-    if (scrolledFraction >= 0.76 && (ratio === null || ratio <= commitThreshold + 0.06)) {
-      animateAndRemoveRecordRow(rowEl, content, dateKey, rec, true, {
-        boundingClientRect: content.getBoundingClientRect(),
-        rootBounds: track.getBoundingClientRect(),
+    if (scrolledFraction >= 0.72 && (ratio === null || ratio <= commitThreshold + 0.08)) {
+      rowEl.dataset.confirmPending = 'open';
+      lastFlipActionTime = performance.now();
+      openDeleteConfirmDialog({
+        rowEl,
+        itemEl: content,
+        trackEl: track,
+        dateKey,
+        rec,
+        viaSwipe: true,
       });
       return;
     }
@@ -2134,8 +2148,34 @@ function initPunchDialogAndButtons() {
       state.pendingDeleteContext = null;
       lastFlipActionTime = performance.now();
 
-      if (choice === 'yes' && ctx) {
-        animateAndRemoveRecordRow(ctx.rowEl, ctx.itemEl, ctx.dateKey, ctx.rec, false, null);
+      if (!ctx) return;
+
+      if (choice === 'yes') {
+        delete ctx.rowEl.dataset.confirmPending;
+        animateAndRemoveRecordRow(ctx.rowEl, ctx.itemEl, ctx.dateKey, ctx.rec, Boolean(ctx.viaSwipe), null);
+      } else {
+        // User selected "No" or dismissed: snap the swiped row smoothly back to rest
+        ctx.rowEl.classList.remove('is-activating');
+        if (ctx.trackEl) {
+          ctx.rowEl.dataset.confirmPending = 'resetting';
+          const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          ctx.trackEl.scrollTo({ left: 0, behavior: reduceMotion ? 'instant' : 'smooth' });
+
+          const checkResetDone = () => {
+            if (!ctx.trackEl || ctx.trackEl.scrollLeft <= 6) {
+              if (ctx.rowEl) delete ctx.rowEl.dataset.confirmPending;
+            } else {
+              requestAnimationFrame(checkResetDone);
+            }
+          };
+          setTimeout(checkResetDone, reduceMotion ? 0 : 60);
+          setTimeout(() => {
+            if (ctx.trackEl) ctx.trackEl.scrollLeft = 0;
+            if (ctx.rowEl) delete ctx.rowEl.dataset.confirmPending;
+          }, 480);
+        } else {
+          delete ctx.rowEl.dataset.confirmPending;
+        }
       }
     });
   }
