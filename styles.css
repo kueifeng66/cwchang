@@ -1139,9 +1139,7 @@ dialog::backdrop {
   color: #c62828;
 }
 
-.card-face.day.today .day-num {
-  color: #b85000;
-}
+
 
 /* If BOTH halves are dark green, crisp light text looks best */
 .card-face.day.upper-out.lower-out .day-num {
